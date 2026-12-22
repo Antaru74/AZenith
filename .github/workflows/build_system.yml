@@ -8,7 +8,7 @@ on:
       - 'sysdaemon/**'
       - 'archdaemon/**'
       - '.github/workflows/build_system.yml'
-  workflow_dispatch: # Memungkinkan trigger manual dari tab Actions
+  workflow_dispatch:
 
 jobs:
   build-and-package:
@@ -29,6 +29,9 @@ jobs:
           ndk-version: r26b
           add-to-path: true
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
 
@@ -36,11 +39,105 @@ jobs:
         run: |
           echo "🔨 Starting Build Process..."
           
-          # 1. Buat skrip build & packaging menggunakan heredoc
           cat << 'BUILDSCRIPT' > build_and_package.sh
           #!/bin/bash
           set -e
 
+          # ========================================
+          # STEP 1: Build gamelist DEX
+          # ========================================
+          echo "📱 Building gamelist DEX..."
+          cd archdaemon/gamelist
+          
+          # Cek apakah ada build script
+          if [ -f "build.sh" ]; then
+              echo "Found build.sh, executing..."
+              chmod +x build.sh
+              ./build.sh
+          elif [ -f "build.gradle" ]; then
+              echo "Found build.gradle, using gradle..."
+              gradle build
+          else
+              # Manual build menggunakan javac + d8
+              echo "Manual build: compiling Java sources..."
+              mkdir -p out/classes
+              
+              # Cari semua file Java
+              find src -name "*.java" > sources.txt
+              
+              # Compile Java ke .class
+              javac -source 11 -target 11 -d out/classes @sources.txt
+              
+              # Convert .class ke .dex menggunakan d8
+              d8 --release --output out out/classes/*.class
+              
+              # Rename jika perlu
+              if [ ! -f "out/azenith_gamelist.dex" ]; then
+                  mv out/classes.dex out/azenith_gamelist.dex 2>/dev/null || true
+              fi
+          fi
+          
+          cd ../..
+
+          # ========================================
+          # STEP 2: Build screenrec DEX dan SO
+          # ========================================
+          echo "🎥 Building screenrec DEX and SO..."
+          cd archdaemon/screenrec
+          
+          # Build DEX (sama seperti gamelist)
+          if [ -f "build.sh" ]; then
+              echo "Found build.sh for DEX, executing..."
+              chmod +x build.sh
+              ./build.sh
+          else
+              echo "Manual build: compiling Java sources for screenrec..."
+              mkdir -p out/classes
+              find src -name "*.java" > sources.txt
+              javac -source 11 -target 11 -d out/classes @sources.txt
+              d8 --release --output out out/classes/*.class
+              if [ ! -f "out/azenith_screenrec.dex" ]; then
+                  mv out/classes.dex out/azenith_screenrec.dex 2>/dev/null || true
+              fi
+          fi
+          
+          # Build SO menggunakan NDK clang
+          echo "Compiling screenrec native library..."
+          mkdir -p out
+          
+          # Cari file C/C++
+          if [ -f "jni/Android.mk" ]; then
+              echo "Found Android.mk, using ndk-build..."
+              $ANDROID_NDK_HOME/ndk-build APP_ABI=arm64-v8a
+              cp libs/arm64-v8a/libazenith_screenrec.so out/libazenith_screenrec_arm64.so
+          elif [ -f "CMakeLists.txt" ]; then
+              echo "Found CMakeLists.txt, using cmake..."
+              mkdir -p build && cd build
+              cmake .. -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+                       -DANDROID_ABI=arm64-v8a \
+                       -DANDROID_PLATFORM=android-29
+              make
+              cp libazenith_screenrec.so ../out/
+              cd ..
+          else
+              # Manual compile menggunakan clang
+              echo "Manual compile: using clang directly..."
+              TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
+              CLANG=$TOOLCHAIN/bin/aarch64-linux-android29-clang
+              
+              # Cari semua file C/C++
+              find jni src -name "*.c" -o -name "*.cpp" > sources.txt
+              
+              $CLANG -shared -fPIC -O2 -o out/libazenith_screenrec_arm64.so @sources.txt \
+                  -I$TOOLCHAIN/sysroot/usr/include \
+                  -landroid -llog
+          fi
+          
+          cd ../..
+
+          # ========================================
+          # STEP 3: Build Rust binaries
+          # ========================================
           echo "🦀 Building sysdaemon (arm64 & arm32)..."
           cd sysdaemon
           cargo ndk -t arm64-v8a -t armeabi-v7a build --release
@@ -51,6 +148,9 @@ jobs:
           cargo ndk -t arm64-v8a -t armeabi-v7a build --release
           cd ..
 
+          # ========================================
+          # STEP 4: Package ZIP
+          # ========================================
           echo "📦 Creating System-Wide ZIP Structure..."
           ZIP_DIR="az_system_zip"
           rm -rf $ZIP_DIR
@@ -59,13 +159,11 @@ jobs:
           mkdir -p $ZIP_DIR/system/etc/selinux
           mkdir -p $ZIP_DIR/META-INF/com/google/android
 
-          # Copy Binaries (Rename agar tidak bentrok dengan modul Magisk jika ada)
           cp sysdaemon/target/aarch64-linux-android/release/azenith-appmonitoring $ZIP_DIR/system/bin/sys.azenith-appmonitoring
           cp sysdaemon/target/armv7-linux-androideabi/release/azenith-appmonitoring $ZIP_DIR/system/bin/sys.azenith-appmonitoring32
           cp archdaemon/target/aarch64-linux-android/release/azenith-service $ZIP_DIR/system/bin/sys.azenith-service
           cp archdaemon/target/armv7-linux-androideabi/release/azenith-service $ZIP_DIR/system/bin/sys.azenith-service32
 
-          # Generate updater-script (Edify) via heredoc
           cat << 'UPDATER' > $ZIP_DIR/META-INF/com/google/android/updater-script
           ui_print("========================================");
           ui_print(" AZenith System-Wide ROM Integration");
@@ -93,9 +191,7 @@ jobs:
           ui_print("Reboot your device to apply changes.");
           UPDATER
 
-          # Generate init.rc via heredoc
           cat << 'INITRC' > $ZIP_DIR/system/etc/init/azenith.rc
-          # AZenith System-Wide Daemons
           service azenith_sysdaemon /system/bin/sys.azenith-appmonitoring
               class late_start
               user root
@@ -111,7 +207,6 @@ jobs:
               oneshot
           INITRC
 
-          # Generate file_contexts untuk berjaga-jaga jika recovery mendukungnya
           cat << 'FILECTX' > $ZIP_DIR/system/etc/selinux/file_contexts
           /system/bin/sys\.azenith-appmonitoring u:object_r:system_file:s0
           /system/bin/sys\.azenith-appmonitoring32 u:object_r:system_file:s0
@@ -125,14 +220,12 @@ jobs:
           zip -r9 ../AZenith_SystemWide_${TIMESTAMP}.zip .
           cd ..
           
-          # Pindahkan zip ke root agar mudah diupload
           mv AZenith_SystemWide_${TIMESTAMP}.zip ../
           echo "ZIP_NAME=AZenith_SystemWide_${TIMESTAMP}.zip" >> $GITHUB_ENV
 
           echo "✅ Build and Packaging Complete!"
           BUILDSCRIPT
 
-          # 2. Jalankan skrip
           chmod +x build_and_package.sh
           ./build_and_package.sh
 
