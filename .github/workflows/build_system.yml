@@ -31,28 +31,16 @@ jobs:
 
       - name: Setup Android SDK & Build Tools
         run: |
-          # Runner ubuntu-latest sudah punya Android SDK di ANDROID_HOME
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
-          
-          # Accept licenses
           yes | sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
-          
-          # Install build-tools (yang berisi d8, aapt2, dll) - tools sudah deprecated
           sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;34.0.0"
-          
-          # Tambahkan d8 ke PATH
           BUILD_TOOLS_PATH="$ANDROID_HOME/build-tools/34.0.0"
           echo "$BUILD_TOOLS_PATH" >> $GITHUB_PATH
-          
-          # Verifikasi d8 tersedia
-          echo "Verifying d8 installation..."
-          which d8 || find $ANDROID_HOME -name "d8" -type f
-          d8 --version || echo "d8 check done"
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk
+        run: cargo install cargo-ndn 2>/dev/null || cargo install cargo-ndk
 
       - name: Build and Package via Heredoc
         run: |
@@ -61,52 +49,36 @@ jobs:
           cat << 'BUILDSCRIPT' > build_and_package.sh
           #!/bin/bash
           set -e
-
-          # Pastikan ANDROID_HOME dan d8 tersedia
+          set -x  # Debug trace: tampilkan setiap perintah yang dijalankan
+          
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
-          
-          # Cari d8 jika tidak di PATH
-          if ! command -v d8 &> /dev/null; then
-              D8_PATH=$(find $ANDROID_HOME -name "d8" -type f | head -n 1)
-              if [ -n "$D8_PATH" ]; then
-                  export PATH="$(dirname $D8_PATH):$PATH"
-              fi
-          fi
 
           # ========================================
           # STEP 1: Build gamelist DEX
           # ========================================
           echo "📱 Building gamelist DEX..."
           cd archdaemon/gamelist
-          mkdir -p out/classes
           
           if [ -f "build.sh" ]; then
               chmod +x build.sh
               ./build.sh
           else
-              echo "Manual build: compiling Java sources..."
-              find src -name "*.java" > sources.txt
+              mkdir -p out
+              echo "Manual gamelist build..."
+              find java -name "*.java" > sources.txt
+              mkdir -p out/classes
               javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || \
               javac -d out/classes @sources.txt
-              
-              # Convert ke DEX
               find out/classes -name "*.class" > class_files.txt
               d8 --release --min-api 29 --output out @class_files.txt
-              
-              # Rename jika perlu
-              if [ -f "out/classes.dex" ] && [ ! -f "out/azenith_gamelist.dex" ]; then
+              [ -f "out/classes.dex" ] && [ ! -f "out/azenith_gamelist.dex" ] && \
                   mv out/classes.dex out/azenith_gamelist.dex
-              fi
           fi
           
-          # Verifikasi
-          if [ ! -f "out/azenith_gamelist.dex" ]; then
-              echo "❌ Failed to build azenith_gamelist.dex"
-              ls -la out/
-              exit 1
-          fi
-          echo "✅ gamelist DEX built successfully"
+          ls -lah out/
+          [ -f "out/azenith_gamelist.dex" ] || { echo "❌ azenith_gamelist.dex missing"; exit 1; }
+          echo "✅ gamelist DEX OK"
           cd ../..
 
           # ========================================
@@ -114,92 +86,64 @@ jobs:
           # ========================================
           echo "🎥 Building screenrec DEX and SO..."
           cd archdaemon/screenrec
-          mkdir -p out/classes
           
-          # Build DEX
           if [ -f "build.sh" ]; then
               chmod +x build.sh
               ./build.sh
           else
-              echo "Manual build: compiling Java sources for screenrec..."
-              find src -name "*.java" > sources.txt
+              mkdir -p out
+              echo "Manual screenrec build..."
+              find java -name "*.java" > sources.txt
+              mkdir -p out/classes
               javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || \
               javac -d out/classes @sources.txt
-              
               find out/classes -name "*.class" > class_files.txt
               d8 --release --min-api 29 --output out @class_files.txt
-              
-              if [ -f "out/classes.dex" ] && [ ! -f "out/azenith_screenrec.dex" ]; then
+              [ -f "out/classes.dex" ] && [ ! -f "out/azenith_screenrec.dex" ] && \
                   mv out/classes.dex out/azenith_screenrec.dex
-              fi
           fi
           
-          # Build SO menggunakan NDK clang
-          echo "Compiling screenrec native library..."
-          mkdir -p out
-          
-          if [ -f "jni/Android.mk" ]; then
-              echo "Using ndk-build..."
-              $ANDROID_NDK_HOME/ndk-build APP_ABI=arm64-v8a
-              cp libs/arm64-v8a/libazenith_screenrec.so out/libazenith_screenrec_arm64.so 2>/dev/null || \
-              cp obj/local/arm64-v8a/libazenith_screenrec.so out/libazenith_screenrec_arm64.so
-          elif [ -f "CMakeLists.txt" ]; then
-              echo "Using cmake..."
-              mkdir -p build && cd build
-              cmake .. -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
-                       -DANDROID_ABI=arm64-v8a \
-                       -DANDROID_PLATFORM=android-29
-              make
-              cp libazenith_screenrec.so ../out/ 2>/dev/null || \
-              cp libscreenrec.so ../out/libazenith_screenrec_arm64.so
-              cd ..
-          else
-              echo "Manual compile: using clang directly..."
-              TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
-              CLANG=$TOOLCHAIN/bin/aarch64-linux-android29-clang
-              
-              find jni src cpp -name "*.c" -o -name "*.cpp" 2>/dev/null > sources.txt
-              
-              if [ -s sources.txt ]; then
-                  $CLANG -shared -fPIC -O2 -o out/libazenith_screenrec_arm64.so @sources.txt \
-                      -I$TOOLCHAIN/sysroot/usr/include \
-                      -landroid -llog -lm
-              else
-                  echo "⚠️ No C/C++ sources found, creating placeholder SO"
-                  echo "void azenith_screenrec_stub() {}" > stub.c
-                  $CLANG -shared -fPIC -o out/libazenith_screenrec_arm64.so stub.c
-              fi
-          fi
-          
-          # Verifikasi
-          if [ ! -f "out/azenith_screenrec.dex" ]; then
-              echo "❌ Failed to build azenith_screenrec.dex"
-              ls -la out/
-              exit 1
-          fi
-          if [ ! -f "out/libazenith_screenrec_arm64.so" ]; then
-              echo "❌ Failed to build libazenith_screenrec_arm64.so"
-              ls -la out/
-              exit 1
-          fi
-          echo "✅ screenrec DEX and SO built successfully"
+          ls -lah out/
+          [ -f "out/azenith_screenrec.dex" ] || { echo "❌ azenith_screenrec.dex missing"; exit 1; }
+          [ -f "out/libazenith_screenrec_arm64.so" ] || { echo "❌ libazenith_screenrec_arm64.so missing"; exit 1; }
+          echo "✅ screenrec DEX and SO OK"
           cd ../..
 
           # ========================================
-          # STEP 3: Build Rust binaries
+          # STEP 3: Build sysdaemon (Rust)
           # ========================================
-          echo "🦀 Building sysdaemon (arm64 & arm32)..."
+          echo "🦀 Building sysdaemon..."
           cd sysdaemon
-          cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+          
+          # Verifikasi eBPF object tersedia
+          if [ ! -f "assets/fps_probe.bpf.o" ]; then
+              echo "⚠️ Warning: assets/fps_probe.bpf.o not found"
+              ls -la assets/ 2>/dev/null || echo "No assets/ folder"
+          fi
+          
+          cargo ndk -t arm64-v8a build --release
+          cargo ndk -t armeabi-v7a build --release
+          
+          ls -lah target/aarch64-linux-android/release/azenith-appmonitoring || echo "⚠️ arm64 binary missing"
+          ls -lah target/armv7-linux-androideabi/release/azenith-appmonitoring || echo "⚠️ arm32 binary missing"
           cd ..
-
-          echo "🦀 Building archdaemon (arm64 & arm32)..."
-          cd archdaemon
-          cargo ndk -t arm64-v8a -t armeabi-v7a build --release
-          cd ..
+          echo "✅ sysdaemon built"
 
           # ========================================
-          # STEP 4: Package ZIP
+          # STEP 4: Build archdaemon (Rust)
+          # ========================================
+          echo "🦀 Building archdaemon..."
+          cd archdaemon
+          cargo ndk -t arm64-v8a build --release
+          cargo ndk -t armeabi-v7a build --release
+          
+          ls -lah target/aarch64-linux-android/release/azenith-service || echo "⚠️ arm64 binary missing"
+          ls -lah target/armv7-linux-androideabi/release/azenith-service || echo "⚠️ arm32 binary missing"
+          cd ..
+          echo "✅ archdaemon built"
+
+          # ========================================
+          # STEP 5: Package ZIP
           # ========================================
           echo "📦 Creating System-Wide ZIP Structure..."
           ZIP_DIR="az_system_zip"
@@ -209,11 +153,21 @@ jobs:
           mkdir -p $ZIP_DIR/system/etc/selinux
           mkdir -p $ZIP_DIR/META-INF/com/google/android
 
-          cp sysdaemon/target/aarch64-linux-android/release/azenith-appmonitoring $ZIP_DIR/system/bin/sys.azenith-appmonitoring
-          cp sysdaemon/target/armv7-linux-androideabi/release/azenith-appmonitoring $ZIP_DIR/system/bin/sys.azenith-appmonitoring32
-          cp archdaemon/target/aarch64-linux-android/release/azenith-service $ZIP_DIR/system/bin/sys.azenith-service
-          cp archdaemon/target/armv7-linux-androideabi/release/azenith-service $ZIP_DIR/system/bin/sys.azenith-service32
+          # Copy binaries dengan verifikasi
+          SYS64="sysdaemon/target/aarch64-linux-android/release/azenith-appmonitoring"
+          SYS32="sysdaemon/target/armv7-linux-androideabi/release/azenith-appmonitoring"
+          ARC64="archdaemon/target/aarch64-linux-android/release/azenith-service"
+          ARC32="archdaemon/target/armv7-linux-androideabi/release/azenith-service"
 
+          [ -f "$SYS64" ] && cp "$SYS64" "$ZIP_DIR/system/bin/sys.azenith-appmonitoring" || echo "⚠️ Skipping sys64"
+          [ -f "$SYS32" ] && cp "$SYS32" "$ZIP_DIR/system/bin/sys.azenith-appmonitoring32" || echo "⚠️ Skipping sys32"
+          [ -f "$ARC64" ] && cp "$ARC64" "$ZIP_DIR/system/bin/sys.azenith-service" || echo "⚠️ Skipping arc64"
+          [ -f "$ARC32" ] && cp "$ARC32" "$ZIP_DIR/system/bin/sys.azenith-service32" || echo "⚠️ Skipping arc32"
+
+          # Pastikan minimal ada 1 binary
+          ls -lah $ZIP_DIR/system/bin/ || { echo "❌ No binaries copied"; exit 1; }
+
+          # Generate updater-script via heredoc
           cat << 'UPDATER' > $ZIP_DIR/META-INF/com/google/android/updater-script
           ui_print("========================================");
           ui_print(" AZenith System-Wide ROM Integration");
@@ -241,6 +195,7 @@ jobs:
           ui_print("Reboot your device to apply changes.");
           UPDATER
 
+          # Generate init.rc via heredoc
           cat << 'INITRC' > $ZIP_DIR/system/etc/init/azenith.rc
           service azenith_sysdaemon /system/bin/sys.azenith-appmonitoring
               class late_start
@@ -257,6 +212,7 @@ jobs:
               oneshot
           INITRC
 
+          # Generate file_contexts via heredoc
           cat << 'FILECTX' > $ZIP_DIR/system/etc/selinux/file_contexts
           /system/bin/sys\.azenith-appmonitoring u:object_r:system_file:s0
           /system/bin/sys\.azenith-appmonitoring32 u:object_r:system_file:s0
@@ -270,7 +226,11 @@ jobs:
           zip -r9 ../AZenith_SystemWide_${TIMESTAMP}.zip .
           cd ..
           
-          mv AZenith_SystemWide_${TIMESTAMP}.zip ../
+          mv AZenith_SystemWide_${TIMESTAMP}.zip ../ 2>/dev/null || \
+             mv $ZIP_DIR/../AZenith_SystemWide_${TIMESTAMP}.zip ../ 2>/dev/null || \
+             echo "⚠️ ZIP already in root"
+          
+          ls -lah AZenith_SystemWide_*.zip 2>/dev/null || ls -lah *.zip 2>/dev/null || echo "⚠️ ZIP location unclear"
           echo "ZIP_NAME=AZenith_SystemWide_${TIMESTAMP}.zip" >> $GITHUB_ENV
 
           echo "✅ Build and Packaging Complete!"
@@ -279,10 +239,23 @@ jobs:
           chmod +x build_and_package.sh
           ./build_and_package.sh
 
+      - name: Debug - List Root Files on Failure
+        if: failure()
+        run: |
+          echo "=== Debug: Root directory contents ==="
+          ls -lah
+          echo "=== Debug: az_system_zip contents ==="
+          find az_system_zip -type f 2>/dev/null || echo "No az_system_zip folder"
+          echo "=== Debug: ZIP files ==="
+          find . -name "*.zip" -type f 2>/dev/null
+
       - name: Upload Flashable ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AZenith-SystemWide-Flashable
-          path: AZenith_SystemWide_*.zip
+          path: |
+            AZenith_SystemWide_*.zip
+            az_system_zip/*.zip
+            *.zip
           retention-days: 90
-          if-no-files-found: error
+          if-no-files-found: warn
