@@ -1,0 +1,141 @@
+name: Build System-Wide Flashable ZIP
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'sysdaemon/**'
+      - 'archdaemon/**'
+      - '.github/workflows/build_system.yml'
+  workflow_dispatch: # Memungkinkan trigger manual dari tab Actions
+
+jobs:
+  build-and-package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Setup Android NDK
+        uses: nubank/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26b
+          add-to-path: true
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Build and Package via Heredoc
+        run: |
+          echo "🔨 Starting Build Process..."
+          
+          # 1. Buat skrip build & packaging menggunakan heredoc
+          cat << 'BUILDSCRIPT' > build_and_package.sh
+          #!/bin/bash
+          set -e
+
+          echo "🦀 Building sysdaemon (arm64 & arm32)..."
+          cd sysdaemon
+          cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+          cd ..
+
+          echo "🦀 Building archdaemon (arm64 & arm32)..."
+          cd archdaemon
+          cargo ndk -t arm64-v8a -t armeabi-v7a build --release
+          cd ..
+
+          echo "📦 Creating System-Wide ZIP Structure..."
+          ZIP_DIR="az_system_zip"
+          rm -rf $ZIP_DIR
+          mkdir -p $ZIP_DIR/system/bin
+          mkdir -p $ZIP_DIR/system/etc/init
+          mkdir -p $ZIP_DIR/system/etc/selinux
+          mkdir -p $ZIP_DIR/META-INF/com/google/android
+
+          # Copy Binaries (Rename agar tidak bentrok dengan modul Magisk jika ada)
+          cp sysdaemon/target/aarch64-linux-android/release/azenith-appmonitoring $ZIP_DIR/system/bin/sys.azenith-appmonitoring
+          cp sysdaemon/target/armv7-linux-androideabi/release/azenith-appmonitoring $ZIP_DIR/system/bin/sys.azenith-appmonitoring32
+          cp archdaemon/target/aarch64-linux-android/release/azenith-service $ZIP_DIR/system/bin/sys.azenith-service
+          cp archdaemon/target/armv7-linux-androideabi/release/azenith-service $ZIP_DIR/system/bin/sys.azenith-service32
+
+          # Generate updater-script (Edify) via heredoc
+          cat << 'UPDATER' > $ZIP_DIR/META-INF/com/google/android/updater-script
+          ui_print("========================================");
+          ui_print(" AZenith System-Wide ROM Integration");
+          ui_print(" Optimized FPS Tracking & Performance");
+          ui_print("========================================");
+          ui_print("Mounting /system...");
+          mount("ext4", "EMMC", "/dev/block/bootdevice/by-name/system", "/system") || mount("f2fs", "EMMC", "/dev/block/bootdevice/by-name/system", "/system");
+          
+          ui_print("Extracting files to /system...");
+          package_extract_dir("system", "/system");
+
+          ui_print("Setting UNIX permissions...");
+          set_perm(0, 0, 0755, "/system/bin/sys.azenith-appmonitoring");
+          set_perm(0, 0, 0755, "/system/bin/sys.azenith-appmonitoring32");
+          set_perm(0, 0, 0755, "/system/bin/sys.azenith-service");
+          set_perm(0, 0, 0755, "/system/bin/sys.azenith-service");
+
+          ui_print("Setting SELinux contexts (system_file)...");
+          set_metadata("/system/bin/sys.azenith-appmonitoring", "uid", 0, "gid", 0, "mode", 0755, "capabilities", 0x0, "selabel", "u:object_r:system_file:s0");
+          set_metadata("/system/bin/sys.azenith-service", "uid", 0, "gid", 0, "mode", 0755, "capabilities", 0x0, "selabel", "u:object_r:system_file:s0");
+
+          ui_print("Installation Complete!");
+          ui_print("Reboot your device to apply changes.");
+          UPDATER
+
+          # Generate init.rc via heredoc
+          cat << 'INITRC' > $ZIP_DIR/system/etc/init/azenith.rc
+          # AZenith System-Wide Daemons
+          service azenith_sysdaemon /system/bin/sys.azenith-appmonitoring
+              class late_start
+              user root
+              group root system readproc
+              capabilities SYS_ADMIN SYS_PTRACE
+              oneshot
+
+          service azenith_archdaemon /system/bin/sys.azenith-service
+              class late_start
+              user root
+              group root system readproc
+              capabilities SYS_ADMIN SYS_PTRACE
+              oneshot
+          INITRC
+
+          # Generate file_contexts untuk berjaga-jaga jika recovery mendukungnya
+          cat << 'FILECTX' > $ZIP_DIR/system/etc/selinux/file_contexts
+          /system/bin/sys\.azenith-appmonitoring u:object_r:system_file:s0
+          /system/bin/sys\.azenith-service u:object_r:system_file:s0
+          FILECTX
+
+          echo "🗜️ Creating Flashable ZIP..."
+          TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+          cd $ZIP_DIR
+          zip -r9 ../AZenith_SystemWide_${TIMESTAMP}.zip .
+          cd ..
+          
+          # Pindahkan zip ke root agar mudah diupload
+          mv AZenith_SystemWide_${TIMESTAMP}.zip ../
+          echo "ZIP_NAME=AZenith_SystemWide_${TIMESTAMP}.zip" >> $GITHUB_ENV
+
+          echo "✅ Build and Packaging Complete!"
+          BUILDSCRIPT
+
+          # 2. Jalankan skrip
+          chmod +x build_and_package.sh
+          ./build_and_package.sh
+
+      - name: Upload Flashable ZIP Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AZenith-SystemWide-Flashable
+          path: AZenith_SystemWide_*.zip
+          retention-days: 90
+          if-no-files-found: error
