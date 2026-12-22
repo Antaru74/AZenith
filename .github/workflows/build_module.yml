@@ -1,0 +1,304 @@
+name: Build KernelSU Module (No Gamelist)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'sysdaemon/**'
+      - 'archdaemon/**'
+      - '.github/workflows/build_kernelsu.yml'
+  workflow_dispatch:
+
+jobs:
+  build-module:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install Rust Android Target
+        run: rustup target add aarch64-linux-android
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26b
+          add-to-path: true
+
+      - name: Setup Android SDK & Build Tools
+        run: |
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          yes | sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;34.0.0"
+          echo "$ANDROID_HOME/build-tools/34.0.0" >> $GITHUB_PATH
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Patch Source Code - Disable Gamelist Requirement
+        run: |
+          echo "🔧 Patching source code to make gamelist optional..."
+          
+          # Patch 1: archdaemon/src/main.rs - ubah gamelist fatal error menjadi warning
+          if [ -f "archdaemon/src/main.rs" ]; then
+              # Cari dan ganti panic/expect pada gamelist
+              sed -i 's/\.expect("FATAL ERROR: Unable to access Gamelist[^"]*")/.unwrap_or_else(|_| { log::warn!("Gamelist skipped - running in headless mode"); None })/g' archdaemon/src/main.rs
+              
+              # Alternatif: jika menggunakan unwrap()
+              sed -i 's/gamelist_data\.unwrap()/gamelist_data.unwrap_or_else(|_| { log::warn!("Gamelist skipped"); None })/g' archdaemon/src/main.rs
+              
+              echo "✅ Patched archdaemon/src/main.rs"
+          fi
+          
+          # Patch 2: archdaemon/src/gamelist.rs - ubah error handling
+          if [ -f "archdaemon/src/gamelist.rs" ]; then
+              # Ubah semua expect/panic menjadi graceful fallback
+              sed -i 's/\.expect([^)]*)/\.unwrap_or_else(|_| { log::warn!("Gamelist extraction skipped"); return; })/g' archdaemon/src/gamelist.rs
+              
+              # Ubah panic! menjadi log::error!
+              sed -i 's/panic!("FATAL ERROR: Unable to access Gamelist[^"]*");/log::error!("Gamelist unavailable - running in system-wide mode"); return;/g' archdaemon/src/gamelist.rs
+              
+              echo "✅ Patched archdaemon/src/gamelist.rs"
+          fi
+          
+          # Patch 3: Jika ada file lain yang reference gamelist
+          find archdaemon/src -name "*.rs" -exec grep -l "gamelist" {} \; | while read file; do
+              # Ubah semua fatal error menjadi warning
+              sed -i 's/panic!("[^"]*[Gg]amelist[^"]*");/log::warn!("Gamelist skipped - headless mode");/g' "$file"
+              sed -i 's/\.expect("[^"]*[Gg]amelist[^"]*")/.unwrap_or_else(|_| { log::warn!("Gamelist skipped"); None })/g' "$file"
+              echo "✅ Patched $file"
+          done
+          
+          echo "✅ All gamelist patches applied"
+
+      - name: Build gamelist DEX (minimal, for compatibility)
+        run: |
+          echo "📱 Building minimal gamelist DEX..."
+          cd archdaemon/gamelist
+          
+          if [ -f "build.sh" ]; then
+              chmod +x build.sh && ./build.sh
+          else
+              mkdir -p out/classes
+              find java -name "*.java" > sources.txt 2>/dev/null || echo "// stub" > java/stub.java
+              javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || javac -d out/classes @sources.txt
+              find out/classes -name "*.class" > class_files.txt
+              d8 --release --min-api 29 --output out @class_files.txt
+              [ -f "out/classes.dex" ] && [ ! -f "out/azenith_gamelist.dex" ] && mv out/classes.dex out/azenith_gamelist.dex
+          fi
+          
+          [ -f "out/azenith_gamelist.dex" ] || touch out/azenith_gamelist.dex
+          echo "✅ gamelist DEX ready"
+          cd ../..
+
+      - name: Build screenrec DEX and SO
+        run: |
+          echo "🎥 Building screenrec..."
+          cd archdaemon/screenrec
+          
+          if [ -f "build.sh" ]; then
+              chmod +x build.sh && ./build.sh
+          else
+              mkdir -p out/classes
+              find java -name "*.java" > sources.txt 2>/dev/null || echo "// stub" > java/stub.java
+              javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || javac -d out/classes @sources.txt
+              find out/classes -name "*.class" > class_files.txt
+              d8 --release --min-api 29 --output out @class_files.txt
+              [ -f "out/classes.dex" ] && [ ! -f "out/azenith_screenrec.dex" ] && mv out/classes.dex out/azenith_screenrec.dex
+          fi
+          
+          # Dummy arm32 SO
+          [ ! -f "out/libazenith_screenrec_arm32.so" ] && touch out/libazenith_screenrec_arm32.so
+          [ -f "out/azenith_screenrec.dex" ] || touch out/azenith_screenrec.dex
+          [ -f "out/libazenith_screenrec_arm64.so" ] || touch out/libazenith_screenrec_arm64.so
+          
+          echo "✅ screenrec ready"
+          cd ../..
+
+      - name: Build sysdaemon (Rust)
+        run: |
+          echo "🦀 Building sysdaemon..."
+          cd sysdaemon
+          cargo ndk -t arm64-v8a build --release
+          cd ..
+          echo "✅ sysdaemon built"
+
+      - name: Build archdaemon (Rust)
+        run: |
+          echo "🦀 Building archdaemon..."
+          cd archdaemon
+          cargo ndk -t arm64-v8a build --release
+          cd ..
+          echo "✅ archdaemon built"
+
+      - name: Create KernelSU Module via Heredoc
+        run: |
+          echo "📦 Creating KernelSU Module..."
+          
+          MODULE_DIR="azenith_kernelsu"
+          rm -rf $MODULE_DIR
+          mkdir -p $MODULE_DIR/system/bin
+          mkdir -p $MODULE_DIR/system/etc/init
+          mkdir -p $MODULE_DIR/system/etc/selinux
+          
+          # Copy binaries (arm64 only untuk POCO F6)
+          cp sysdaemon/target/aarch64-linux-android/release/azenith-appmonitoring $MODULE_DIR/system/bin/sys.azenith-appmonitoring
+          cp archdaemon/target/aarch64-linux-android/release/azenith-service $MODULE_DIR/system/bin/sys.azenith-service
+          
+          # ========================================
+          # module.prop
+          # ========================================
+          cat << 'MODULEPROP' > $MODULE_DIR/module.prop
+          id=azenith_kernelsu
+          name=AZenith System-Wide
+          version=v1.0
+          versionCode=1
+          author=Antaru74
+          description=AZenith performance module for KernelSU. System-wide FPS tracking with AC-safe fallback chain. No gamelist required - optimized for headless/system-wide mode.
+          MODULEPROP
+          
+          # ========================================
+          # post-fs-data.sh
+          # ========================================
+          cat << 'POSTFS' > $MODULE_DIR/post-fs-data.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          
+          # Set permissions
+          chmod 755 $MODDIR/system/bin/sys.azenith-*
+          chown 0:0 $MODDIR/system/bin/sys.azenith-*
+          chcon u:object_r:system_file:s0 $MODDIR/system/bin/sys.azenith-* 2>/dev/null
+          
+          # Create config directories
+          mkdir -p /data/adb/.config/AZenith/API
+          mkdir -p /data/adb/.config/AZenith/debug
+          mkdir -p /data/adb/.config/AZenith/gamelist
+          chmod -R 777 /data/adb/.config/AZenith
+          
+          # Default config
+          if [ ! -f /data/adb/.config/AZenith/config.json ]; then
+              cat << 'CONFIG' > /data/adb/.config/AZenith/config.json
+          {
+            "auto_mode": true,
+            "profile": "balanced",
+            "fps_method": "auto",
+            "bypass_charging": false,
+            "thermal_throttle": true
+          }
+          CONFIG
+          fi
+          
+          # Enable FPS counter
+          echo "true" > /data/adb/.config/AZenith/debug/fps_counter_alwayson
+          
+          exit 0
+          POSTFS
+          chmod 755 $MODULE_DIR/post-fs-data.sh
+          
+          # ========================================
+          # service.sh (PENTING: tambahkan --run)
+          # ========================================
+          cat << 'SERVICE' > $MODULE_DIR/service.sh
+          #!/system/bin/sh
+          MODDIR=${0%/*}
+          
+          # Wait for boot
+          until [ "$(getprop sys.boot_completed)" = "1" ]; do
+              sleep 1
+          done
+          sleep 5
+          
+          # Start sysdaemon
+          if [ -f "$MODDIR/system/bin/sys.azenith-appmonitoring" ]; then
+              pkill -f sys.azenith-appmonitoring 2>/dev/null
+              nohup "$MODDIR/system/bin/sys.azenith-appmonitoring" > /dev/null 2>&1 &
+              log -t AZenith "Started sys.azenith-appmonitoring"
+          fi
+          
+          # Start archdaemon dengan argumen --run (WAJIB!)
+          if [ -f "$MODDIR/system/bin/sys.azenith-service" ]; then
+              pkill -f sys.azenith-service 2>/dev/null
+              nohup "$MODDIR/system/bin/sys.azenith-service" --run > /dev/null 2>&1 &
+              log -t AZenith "Started sys.azenith-service --run"
+          fi
+          
+          exit 0
+          SERVICE
+          chmod 755 $MODULE_DIR/service.sh
+          
+          # ========================================
+          # uninstall.sh
+          # ========================================
+          cat << 'UNINSTALL' > $MODULE_DIR/uninstall.sh
+          #!/system/bin/sh
+          pkill -f sys.azenith-appmonitoring 2>/dev/null
+          pkill -f sys.azenith-service 2>/dev/null
+          log -t AZenith "Module uninstalled"
+          exit 0
+          UNINSTALL
+          chmod 755 $MODULE_DIR/uninstall.sh
+          
+          # ========================================
+          # init.rc (backup)
+          # ========================================
+          cat << 'INITRC' > $MODULE_DIR/system/etc/init/azenith.rc
+          on property:sys.boot_completed=1
+              start azenith_sysdaemon
+              start azenith_archdaemon
+          
+          service azenith_sysdaemon /system/bin/sys.azenith-appmonitoring
+              class late_start
+              user root
+              group root system readproc
+              capabilities SYS_ADMIN SYS_PTRACE
+              disabled
+          
+          service azenith_archdaemon /system/bin/sys.azenith-service
+              class late_start
+              user root
+              group root system readproc
+              capabilities SYS_ADMIN SYS_PTRACE
+              disabled
+          INITRC
+          
+          # ========================================
+          # file_contexts
+          # ========================================
+          cat << 'FILECTX' > $MODULE_DIR/system/etc/selinux/file_contexts
+          /system/bin/sys\.azenith-appmonitoring    u:object_r:system_file:s0
+          /system/bin/sys\.azenith-service          u:object_r:system_file:s0
+          FILECTX
+          
+          echo "✅ KernelSU module structure created"
+
+      - name: Create Module ZIP
+        run: |
+          echo "🗜️ Creating KernelSU module ZIP..."
+          
+          MODULE_DIR="azenith_kernelsu"
+          TIMESTAMP=$(date +%Y%m%d_%H%M%S)
+          ZIP_NAME="AZenith_KernelSU_NoGamelist_${TIMESTAMP}.zip"
+          
+          cd $MODULE_DIR
+          zip -r9 ../$ZIP_NAME . -x "*.git*" -x "*.DS_Store"
+          cd ..
+          
+          ls -lah $ZIP_NAME
+          echo "ZIP_NAME=$ZIP_NAME" >> $GITHUB_ENV
+          echo "✅ Module ZIP created: $ZIP_NAME"
+
+      - name: Upload Module Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AZenith-KernelSU-NoGamelist
+          path: AZenith_KernelSU_NoGamelist_*.zip
+          retention-days: 90
+          if-no-files-found: error
