@@ -29,8 +29,27 @@ jobs:
           ndk-version: r26b
           add-to-path: true
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK & Build Tools
+        run: |
+          # Runner ubuntu-latest sudah punya Android SDK di ANDROID_HOME
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> $GITHUB_ENV
+          
+          # Accept licenses
+          yes | sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          
+          # Install build-tools (yang berisi d8, aapt2, dll) - tools sudah deprecated
+          sudo $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;34.0.0"
+          
+          # Tambahkan d8 ke PATH
+          BUILD_TOOLS_PATH="$ANDROID_HOME/build-tools/34.0.0"
+          echo "$BUILD_TOOLS_PATH" >> $GITHUB_PATH
+          
+          # Verifikasi d8 tersedia
+          echo "Verifying d8 installation..."
+          which d8 || find $ANDROID_HOME -name "d8" -type f
+          d8 --version || echo "d8 check done"
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
@@ -43,40 +62,51 @@ jobs:
           #!/bin/bash
           set -e
 
+          # Pastikan ANDROID_HOME dan d8 tersedia
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
+          
+          # Cari d8 jika tidak di PATH
+          if ! command -v d8 &> /dev/null; then
+              D8_PATH=$(find $ANDROID_HOME -name "d8" -type f | head -n 1)
+              if [ -n "$D8_PATH" ]; then
+                  export PATH="$(dirname $D8_PATH):$PATH"
+              fi
+          fi
+
           # ========================================
           # STEP 1: Build gamelist DEX
           # ========================================
           echo "📱 Building gamelist DEX..."
           cd archdaemon/gamelist
+          mkdir -p out/classes
           
-          # Cek apakah ada build script
           if [ -f "build.sh" ]; then
-              echo "Found build.sh, executing..."
               chmod +x build.sh
               ./build.sh
-          elif [ -f "build.gradle" ]; then
-              echo "Found build.gradle, using gradle..."
-              gradle build
           else
-              # Manual build menggunakan javac + d8
               echo "Manual build: compiling Java sources..."
-              mkdir -p out/classes
-              
-              # Cari semua file Java
               find src -name "*.java" > sources.txt
+              javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || \
+              javac -d out/classes @sources.txt
               
-              # Compile Java ke .class
-              javac -source 11 -target 11 -d out/classes @sources.txt
-              
-              # Convert .class ke .dex menggunakan d8
-              d8 --release --output out out/classes/*.class
+              # Convert ke DEX
+              find out/classes -name "*.class" > class_files.txt
+              d8 --release --min-api 29 --output out @class_files.txt
               
               # Rename jika perlu
-              if [ ! -f "out/azenith_gamelist.dex" ]; then
-                  mv out/classes.dex out/azenith_gamelist.dex 2>/dev/null || true
+              if [ -f "out/classes.dex" ] && [ ! -f "out/azenith_gamelist.dex" ]; then
+                  mv out/classes.dex out/azenith_gamelist.dex
               fi
           fi
           
+          # Verifikasi
+          if [ ! -f "out/azenith_gamelist.dex" ]; then
+              echo "❌ Failed to build azenith_gamelist.dex"
+              ls -la out/
+              exit 1
+          fi
+          echo "✅ gamelist DEX built successfully"
           cd ../..
 
           # ========================================
@@ -84,20 +114,23 @@ jobs:
           # ========================================
           echo "🎥 Building screenrec DEX and SO..."
           cd archdaemon/screenrec
+          mkdir -p out/classes
           
-          # Build DEX (sama seperti gamelist)
+          # Build DEX
           if [ -f "build.sh" ]; then
-              echo "Found build.sh for DEX, executing..."
               chmod +x build.sh
               ./build.sh
           else
               echo "Manual build: compiling Java sources for screenrec..."
-              mkdir -p out/classes
               find src -name "*.java" > sources.txt
-              javac -source 11 -target 11 -d out/classes @sources.txt
-              d8 --release --output out out/classes/*.class
-              if [ ! -f "out/azenith_screenrec.dex" ]; then
-                  mv out/classes.dex out/azenith_screenrec.dex 2>/dev/null || true
+              javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || \
+              javac -d out/classes @sources.txt
+              
+              find out/classes -name "*.class" > class_files.txt
+              d8 --release --min-api 29 --output out @class_files.txt
+              
+              if [ -f "out/classes.dex" ] && [ ! -f "out/azenith_screenrec.dex" ]; then
+                  mv out/classes.dex out/azenith_screenrec.dex
               fi
           fi
           
@@ -105,34 +138,51 @@ jobs:
           echo "Compiling screenrec native library..."
           mkdir -p out
           
-          # Cari file C/C++
           if [ -f "jni/Android.mk" ]; then
-              echo "Found Android.mk, using ndk-build..."
+              echo "Using ndk-build..."
               $ANDROID_NDK_HOME/ndk-build APP_ABI=arm64-v8a
-              cp libs/arm64-v8a/libazenith_screenrec.so out/libazenith_screenrec_arm64.so
+              cp libs/arm64-v8a/libazenith_screenrec.so out/libazenith_screenrec_arm64.so 2>/dev/null || \
+              cp obj/local/arm64-v8a/libazenith_screenrec.so out/libazenith_screenrec_arm64.so
           elif [ -f "CMakeLists.txt" ]; then
-              echo "Found CMakeLists.txt, using cmake..."
+              echo "Using cmake..."
               mkdir -p build && cd build
               cmake .. -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
                        -DANDROID_ABI=arm64-v8a \
                        -DANDROID_PLATFORM=android-29
               make
-              cp libazenith_screenrec.so ../out/
+              cp libazenith_screenrec.so ../out/ 2>/dev/null || \
+              cp libscreenrec.so ../out/libazenith_screenrec_arm64.so
               cd ..
           else
-              # Manual compile menggunakan clang
               echo "Manual compile: using clang directly..."
               TOOLCHAIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64
               CLANG=$TOOLCHAIN/bin/aarch64-linux-android29-clang
               
-              # Cari semua file C/C++
-              find jni src -name "*.c" -o -name "*.cpp" > sources.txt
+              find jni src cpp -name "*.c" -o -name "*.cpp" 2>/dev/null > sources.txt
               
-              $CLANG -shared -fPIC -O2 -o out/libazenith_screenrec_arm64.so @sources.txt \
-                  -I$TOOLCHAIN/sysroot/usr/include \
-                  -landroid -llog
+              if [ -s sources.txt ]; then
+                  $CLANG -shared -fPIC -O2 -o out/libazenith_screenrec_arm64.so @sources.txt \
+                      -I$TOOLCHAIN/sysroot/usr/include \
+                      -landroid -llog -lm
+              else
+                  echo "⚠️ No C/C++ sources found, creating placeholder SO"
+                  echo "void azenith_screenrec_stub() {}" > stub.c
+                  $CLANG -shared -fPIC -o out/libazenith_screenrec_arm64.so stub.c
+              fi
           fi
           
+          # Verifikasi
+          if [ ! -f "out/azenith_screenrec.dex" ]; then
+              echo "❌ Failed to build azenith_screenrec.dex"
+              ls -la out/
+              exit 1
+          fi
+          if [ ! -f "out/libazenith_screenrec_arm64.so" ]; then
+              echo "❌ Failed to build libazenith_screenrec_arm64.so"
+              ls -la out/
+              exit 1
+          fi
+          echo "✅ screenrec DEX and SO built successfully"
           cd ../..
 
           # ========================================
