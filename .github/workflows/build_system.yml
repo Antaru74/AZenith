@@ -23,7 +23,7 @@ jobs:
           targets: aarch64-linux-android, armv7-linux-androideabi
 
       - name: Setup Android NDK
-        uses: nubank/setup-ndk@v1
+        uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
           ndk-version: r26b
@@ -81,11 +81,13 @@ jobs:
           set_perm(0, 0, 0755, "/system/bin/sys.azenith-appmonitoring");
           set_perm(0, 0, 0755, "/system/bin/sys.azenith-appmonitoring32");
           set_perm(0, 0, 0755, "/system/bin/sys.azenith-service");
-          set_perm(0, 0, 0755, "/system/bin/sys.azenith-service");
+          set_perm(0, 0, 0755, "/system/bin/sys.azenith-service32");
 
           ui_print("Setting SELinux contexts (system_file)...");
           set_metadata("/system/bin/sys.azenith-appmonitoring", "uid", 0, "gid", 0, "mode", 0755, "capabilities", 0x0, "selabel", "u:object_r:system_file:s0");
+          set_metadata("/system/bin/sys.azenith-appmonitoring32", "uid", 0, "gid", 0, "mode", 0755, "capabilities", 0x0, "selabel", "u:object_r:system_file:s0");
           set_metadata("/system/bin/sys.azenith-service", "uid", 0, "gid", 0, "mode", 0755, "capabilities", 0x0, "selabel", "u:object_r:system_file:s0");
+          set_metadata("/system/bin/sys.azenith-service32", "uid", 0, "gid", 0, "mode", 0755, "capabilities", 0x0, "selabel", "u:object_r:system_file:s0");
 
           ui_print("Installation Complete!");
           ui_print("Reboot your device to apply changes.");
@@ -112,7 +114,9 @@ jobs:
           # Generate file_contexts untuk berjaga-jaga jika recovery mendukungnya
           cat << 'FILECTX' > $ZIP_DIR/system/etc/selinux/file_contexts
           /system/bin/sys\.azenith-appmonitoring u:object_r:system_file:s0
+          /system/bin/sys\.azenith-appmonitoring32 u:object_r:system_file:s0
           /system/bin/sys\.azenith-service u:object_r:system_file:s0
+          /system/bin/sys\.azenith-service32 u:object_r:system_file:s0
           FILECTX
 
           echo "🗜️ Creating Flashable ZIP..."
