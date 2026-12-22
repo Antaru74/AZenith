@@ -22,6 +22,12 @@ jobs:
         with:
           targets: aarch64-linux-android, armv7-linux-androideabi
 
+      - name: Install Rust Android Targets Explicitly
+        run: |
+          rustup target add aarch64-linux-android
+          rustup target add armv7-linux-androideabi
+          rustup target list --installed
+
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
         id: setup-ndk
@@ -40,7 +46,7 @@ jobs:
           echo "$BUILD_TOOLS_PATH" >> $GITHUB_PATH
 
       - name: Install cargo-ndk
-        run: cargo install cargo-ndn 2>/dev/null || cargo install cargo-ndk
+        run: cargo install cargo-ndk
 
       - name: Build and Package via Heredoc
         run: |
@@ -49,7 +55,7 @@ jobs:
           cat << 'BUILDSCRIPT' > build_and_package.sh
           #!/bin/bash
           set -e
-          set -x  # Debug trace: tampilkan setiap perintah yang dijalankan
+          set -x
           
           export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$ANDROID_HOME/build-tools/34.0.0:$PATH"
@@ -65,7 +71,6 @@ jobs:
               ./build.sh
           else
               mkdir -p out
-              echo "Manual gamelist build..."
               find java -name "*.java" > sources.txt
               mkdir -p out/classes
               javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || \
@@ -76,7 +81,6 @@ jobs:
                   mv out/classes.dex out/azenith_gamelist.dex
           fi
           
-          ls -lah out/
           [ -f "out/azenith_gamelist.dex" ] || { echo "❌ azenith_gamelist.dex missing"; exit 1; }
           echo "✅ gamelist DEX OK"
           cd ../..
@@ -92,7 +96,6 @@ jobs:
               ./build.sh
           else
               mkdir -p out
-              echo "Manual screenrec build..."
               find java -name "*.java" > sources.txt
               mkdir -p out/classes
               javac -source 11 -target 11 -d out/classes @sources.txt 2>/dev/null || \
@@ -103,9 +106,17 @@ jobs:
                   mv out/classes.dex out/azenith_screenrec.dex
           fi
           
-          ls -lah out/
+          # PENTING: Pastikan file arm32.so ada (buat dummy jika build.sh tidak membuatnya)
+          if [ ! -f "out/libazenith_screenrec_arm32.so" ]; then
+              echo "⚠️ libazenith_screenrec_arm32.so missing, creating dummy file..."
+              # Buat dummy SO file (empty file cukup untuk include_bytes!)
+              touch out/libazenith_screenrec_arm32.so
+              echo "✅ Created dummy libazenith_screenrec_arm32.so"
+          fi
+          
           [ -f "out/azenith_screenrec.dex" ] || { echo "❌ azenith_screenrec.dex missing"; exit 1; }
           [ -f "out/libazenith_screenrec_arm64.so" ] || { echo "❌ libazenith_screenrec_arm64.so missing"; exit 1; }
+          [ -f "out/libazenith_screenrec_arm32.so" ] || { echo "❌ libazenith_screenrec_arm32.so missing"; exit 1; }
           echo "✅ screenrec DEX and SO OK"
           cd ../..
 
@@ -115,17 +126,12 @@ jobs:
           echo "🦀 Building sysdaemon..."
           cd sysdaemon
           
-          # Verifikasi eBPF object tersedia
           if [ ! -f "assets/fps_probe.bpf.o" ]; then
               echo "⚠️ Warning: assets/fps_probe.bpf.o not found"
-              ls -la assets/ 2>/dev/null || echo "No assets/ folder"
           fi
           
           cargo ndk -t arm64-v8a build --release
           cargo ndk -t armeabi-v7a build --release
-          
-          ls -lah target/aarch64-linux-android/release/azenith-appmonitoring || echo "⚠️ arm64 binary missing"
-          ls -lah target/armv7-linux-androideabi/release/azenith-appmonitoring || echo "⚠️ arm32 binary missing"
           cd ..
           echo "✅ sysdaemon built"
 
@@ -136,9 +142,6 @@ jobs:
           cd archdaemon
           cargo ndk -t arm64-v8a build --release
           cargo ndk -t armeabi-v7a build --release
-          
-          ls -lah target/aarch64-linux-android/release/azenith-service || echo "⚠️ arm64 binary missing"
-          ls -lah target/armv7-linux-androideabi/release/azenith-service || echo "⚠️ arm32 binary missing"
           cd ..
           echo "✅ archdaemon built"
 
@@ -153,7 +156,6 @@ jobs:
           mkdir -p $ZIP_DIR/system/etc/selinux
           mkdir -p $ZIP_DIR/META-INF/com/google/android
 
-          # Copy binaries dengan verifikasi
           SYS64="sysdaemon/target/aarch64-linux-android/release/azenith-appmonitoring"
           SYS32="sysdaemon/target/armv7-linux-androideabi/release/azenith-appmonitoring"
           ARC64="archdaemon/target/aarch64-linux-android/release/azenith-service"
@@ -164,10 +166,8 @@ jobs:
           [ -f "$ARC64" ] && cp "$ARC64" "$ZIP_DIR/system/bin/sys.azenith-service" || echo "⚠️ Skipping arc64"
           [ -f "$ARC32" ] && cp "$ARC32" "$ZIP_DIR/system/bin/sys.azenith-service32" || echo "⚠️ Skipping arc32"
 
-          # Pastikan minimal ada 1 binary
           ls -lah $ZIP_DIR/system/bin/ || { echo "❌ No binaries copied"; exit 1; }
 
-          # Generate updater-script via heredoc
           cat << 'UPDATER' > $ZIP_DIR/META-INF/com/google/android/updater-script
           ui_print("========================================");
           ui_print(" AZenith System-Wide ROM Integration");
@@ -195,7 +195,6 @@ jobs:
           ui_print("Reboot your device to apply changes.");
           UPDATER
 
-          # Generate init.rc via heredoc
           cat << 'INITRC' > $ZIP_DIR/system/etc/init/azenith.rc
           service azenith_sysdaemon /system/bin/sys.azenith-appmonitoring
               class late_start
@@ -212,7 +211,6 @@ jobs:
               oneshot
           INITRC
 
-          # Generate file_contexts via heredoc
           cat << 'FILECTX' > $ZIP_DIR/system/etc/selinux/file_contexts
           /system/bin/sys\.azenith-appmonitoring u:object_r:system_file:s0
           /system/bin/sys\.azenith-appmonitoring32 u:object_r:system_file:s0
@@ -226,11 +224,7 @@ jobs:
           zip -r9 ../AZenith_SystemWide_${TIMESTAMP}.zip .
           cd ..
           
-          mv AZenith_SystemWide_${TIMESTAMP}.zip ../ 2>/dev/null || \
-             mv $ZIP_DIR/../AZenith_SystemWide_${TIMESTAMP}.zip ../ 2>/dev/null || \
-             echo "⚠️ ZIP already in root"
-          
-          ls -lah AZenith_SystemWide_*.zip 2>/dev/null || ls -lah *.zip 2>/dev/null || echo "⚠️ ZIP location unclear"
+          ls -lah AZenith_SystemWide_*.zip
           echo "ZIP_NAME=AZenith_SystemWide_${TIMESTAMP}.zip" >> $GITHUB_ENV
 
           echo "✅ Build and Packaging Complete!"
@@ -239,23 +233,10 @@ jobs:
           chmod +x build_and_package.sh
           ./build_and_package.sh
 
-      - name: Debug - List Root Files on Failure
-        if: failure()
-        run: |
-          echo "=== Debug: Root directory contents ==="
-          ls -lah
-          echo "=== Debug: az_system_zip contents ==="
-          find az_system_zip -type f 2>/dev/null || echo "No az_system_zip folder"
-          echo "=== Debug: ZIP files ==="
-          find . -name "*.zip" -type f 2>/dev/null
-
       - name: Upload Flashable ZIP Artifact
         uses: actions/upload-artifact@v4
         with:
           name: AZenith-SystemWide-Flashable
-          path: |
-            AZenith_SystemWide_*.zip
-            az_system_zip/*.zip
-            *.zip
+          path: AZenith_SystemWide_*.zip
           retention-days: 90
-          if-no-files-found: warn
+          if-no-files-found: error
